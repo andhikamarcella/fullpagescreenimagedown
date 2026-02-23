@@ -5,6 +5,11 @@
     captureFilename: 'capture.png',
     images: [],
     selectMode: false,
+    scanning: false,
+    scanDebounceTimer: null,
+    captureRunning: false,
+    visibleRenderLimit: 45,
+    selectedUrls: new Set(),
     settings: {
       autoDownload: true,
       highRes: true
@@ -30,8 +35,17 @@
     downloadAllBtn: document.getElementById('download-all-btn'),
     toggleSelectBtn: document.getElementById('toggle-select-btn'),
     autoDownload: document.getElementById('auto-download'),
-    highRes: document.getElementById('high-res')
+    highRes: document.getElementById('high-res'),
+    downloadSelectedBtn: null
   };
+
+  function getFilteredImages() {
+    const threshold = refs.filter.value;
+    const source = [...state.images].sort((a, b) => (b.width * b.height) - (a.width * a.height));
+    if (threshold === 'all') return source;
+    const min = Number(threshold);
+    return source.filter((item) => (item.width || 0) >= min);
+  }
 
   async function getActiveTab() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -69,8 +83,24 @@
     refs.highRes.checked = state.settings.highRes;
   }
 
+  function setCaptureControls(isRunning) {
+    state.captureRunning = isRunning;
+    refs.captureBtn.disabled = isRunning;
+    if (isRunning) {
+      refs.captureBtn.textContent = 'Capturing...';
+      refs.downloadShotBtn.disabled = true;
+      refs.copyShotBtn.disabled = true;
+    } else {
+      refs.captureBtn.textContent = 'Capture Full Page';
+      refs.downloadShotBtn.disabled = !state.captureDataUrl;
+      refs.copyShotBtn.disabled = !state.captureDataUrl;
+    }
+  }
+
   async function captureFullPage() {
-    refs.captureBtn.disabled = true;
+    if (state.captureRunning) return;
+
+    setCaptureControls(true);
     setProgress(0);
     setCaptureStatus('Capturing page...');
 
@@ -80,19 +110,18 @@
 
       state.captureDataUrl = response.dataUrl;
       state.captureFilename = response.filename || 'capture.png';
-
-      refs.downloadShotBtn.disabled = false;
-      refs.copyShotBtn.disabled = false;
       setProgress(100);
       setCaptureStatus('Capture complete.');
 
       if (state.settings.autoDownload) {
         await downloadCapture();
       }
+
+      scheduleAutoScan('Screenshot completed. Auto scanning images...');
     } catch (error) {
       setCaptureStatus(`Error: ${error.message}`);
     } finally {
-      refs.captureBtn.disabled = false;
+      setCaptureControls(false);
     }
   }
 
@@ -117,84 +146,149 @@
     setCaptureStatus('Copied to clipboard.');
   }
 
-  function applyFilter(items) {
-    const threshold = refs.filter.value;
-    if (threshold === 'all') return items;
-    const min = Number(threshold);
-    return items.filter((item) => Math.max(item.width || 0, item.height || 0) >= min);
+  function updateBulkButtons() {
+    const filtered = getFilteredImages();
+    const selectedInFiltered = filtered.filter((item) => state.selectedUrls.has(item.url));
+
+    refs.downloadAllBtn.disabled = filtered.length === 0 || state.scanning;
+    refs.downloadSelectedBtn.disabled = selectedInFiltered.length === 0 || state.scanning;
+  }
+
+  function createThumb(item, idx) {
+    const selected = state.selectedUrls.has(item.url);
+    const wrapper = document.createElement('article');
+    wrapper.className = 'thumb';
+    wrapper.innerHTML = `
+      <img src="${item.url}" alt="img-${idx}" loading="lazy" />
+      <div class="thumb-info">
+        <label style="display:flex;gap:6px;align-items:center;margin-bottom:4px;">
+          <input type="checkbox" data-select-url="${item.url}" ${selected ? 'checked' : ''} />
+          Select
+        </label>
+        <div>${item.width || '?'} × ${item.height || '?'}</div>
+        <button class="btn" data-download-url="${item.url}">Download</button>
+      </div>
+    `;
+    return wrapper;
   }
 
   function renderImageGrid() {
-    const filtered = applyFilter(state.images);
+    const filtered = getFilteredImages();
     refs.imageGrid.innerHTML = '';
 
-    filtered.forEach((item, idx) => {
-      const el = document.createElement('article');
-      el.className = 'thumb';
-      el.innerHTML = `
-        <img src="${item.url}" alt="img-${idx}" loading="lazy" />
-        <div class="thumb-info">
-          <div>${item.width || '?'} × ${item.height || '?'}</div>
-          <button class="btn" data-download="${idx}">Download</button>
-        </div>
-      `;
-      refs.imageGrid.appendChild(el);
-    });
+    const maxRender = Math.min(filtered.length, 300);
+    const batchSize = 20;
+    let cursor = 0;
 
-    refs.downloadAllBtn.disabled = filtered.length === 0;
-    setImageStatus(`Found ${state.images.length} images (${filtered.length} shown).`);
+    const renderBatch = () => {
+      if (cursor >= Math.min(maxRender, state.visibleRenderLimit)) {
+        const selectedCount = filtered.filter((item) => state.selectedUrls.has(item.url)).length;
+        const moreNote = maxRender > state.visibleRenderLimit
+          ? ` (showing ${state.visibleRenderLimit}/${maxRender})`
+          : '';
+        setImageStatus(`Found ${state.images.length} images (${filtered.length} shown, ${selectedCount} selected)${moreNote}.`);
+        updateBulkButtons();
+        return;
+      }
+
+      const fragment = document.createDocumentFragment();
+      const end = Math.min(cursor + batchSize, state.visibleRenderLimit, maxRender);
+      for (let i = cursor; i < end; i += 1) {
+        fragment.appendChild(createThumb(filtered[i], i));
+      }
+      refs.imageGrid.appendChild(fragment);
+      cursor = end;
+      requestAnimationFrame(renderBatch);
+    };
+
+    requestAnimationFrame(renderBatch);
   }
 
-  async function scanImages() {
+  async function scanImages(reason = 'Scanning page images...') {
+    if (state.scanning) return;
+
+    state.scanning = true;
     refs.scanImagesBtn.disabled = true;
-    setImageStatus('Scanning page images...');
+    updateBulkButtons();
+    setImageStatus(reason);
 
     try {
       const response = await sendToContent({ type: 'SCAN_IMAGES' });
       if (!response?.ok) throw new Error(response?.error || 'Scan failed');
-      state.images = response.images
+
+      const total = response.images?.length || 0;
+      setImageStatus(`Scanning ${total} images...`);
+
+      state.images = (response.images || [])
         .map((item) => ({
           ...item,
           url: state.settings.highRes ? WebCaptureUtils.guessFullSizeUrl(item.url) : item.url
         }))
-        .filter((item) => !!item.url);
+        .filter((item) => !!item.url)
+        .sort((a, b) => (b.width * b.height) - (a.width * a.height));
+
+      state.selectedUrls = new Set(
+        [...state.selectedUrls].filter((url) => state.images.some((item) => item.url === url))
+      );
+
       renderImageGrid();
     } catch (error) {
       setImageStatus(`Error: ${error.message}`);
     } finally {
+      state.scanning = false;
       refs.scanImagesBtn.disabled = false;
+      updateBulkButtons();
     }
   }
 
-  async function downloadSingleImage(index) {
-    const filtered = applyFilter(state.images);
-    const item = filtered[index];
-    if (!item) return;
+  function scheduleAutoScan(statusText) {
+    if (statusText) setImageStatus(statusText);
+
+    if (state.scanDebounceTimer) {
+      clearTimeout(state.scanDebounceTimer);
+    }
+
+    state.scanDebounceTimer = setTimeout(() => {
+      scanImages('Auto scanning images...');
+    }, 350);
+  }
+
+  async function downloadSingleImageByUrl(url, index) {
     const response = await chrome.runtime.sendMessage({
       type: 'DOWNLOAD_IMAGE_URL',
-      url: item.url,
+      url,
       index: index + 1
     });
+
     if (!response?.ok) {
-      setImageStatus(`Download failed: ${response?.error || 'Unknown'}`);
-      return;
+      throw new Error(response?.error || 'Unknown download error');
     }
-    setImageStatus('Image downloaded.');
   }
 
   async function downloadAllImages() {
-    const filtered = applyFilter(state.images);
+    const filtered = getFilteredImages();
     if (!filtered.length) return;
 
     setImageStatus(`Downloading ${filtered.length} images...`);
+
     for (let i = 0; i < filtered.length; i += 1) {
-      await chrome.runtime.sendMessage({
-        type: 'DOWNLOAD_IMAGE_URL',
-        url: filtered[i].url,
-        index: i + 1
-      });
+      await downloadSingleImageByUrl(filtered[i].url, i);
     }
+
     setImageStatus(`Downloaded ${filtered.length} images.`);
+  }
+
+  async function downloadSelectedImages() {
+    const filtered = getFilteredImages().filter((item) => state.selectedUrls.has(item.url));
+    if (!filtered.length) return;
+
+    setImageStatus(`Downloading ${filtered.length} selected images...`);
+
+    for (let i = 0; i < filtered.length; i += 1) {
+      await downloadSingleImageByUrl(filtered[i].url, i);
+    }
+
+    setImageStatus(`Downloaded ${filtered.length} selected images.`);
   }
 
   async function toggleSelectMode() {
@@ -217,21 +311,55 @@
     });
   }
 
+  function ensureDownloadSelectedButton() {
+    if (refs.downloadSelectedBtn) return;
+
+    const btn = document.createElement('button');
+    btn.id = 'download-selected-btn';
+    btn.className = 'btn';
+    btn.textContent = 'Download Selected';
+    btn.disabled = true;
+    refs.downloadAllBtn.insertAdjacentElement('afterend', btn);
+    refs.downloadSelectedBtn = btn;
+  }
+
   function bindEvents() {
+    ensureDownloadSelectedButton();
+
     refs.tabs.forEach((tab) => tab.addEventListener('click', () => switchTab(tab.dataset.tab)));
     refs.captureBtn.addEventListener('click', captureFullPage);
     refs.downloadShotBtn.addEventListener('click', downloadCapture);
     refs.copyShotBtn.addEventListener('click', copyCaptureToClipboard);
 
-    refs.scanImagesBtn.addEventListener('click', scanImages);
+    refs.scanImagesBtn.addEventListener('click', () => scanImages('Scanning page images...'));
     refs.downloadAllBtn.addEventListener('click', downloadAllImages);
+    refs.downloadSelectedBtn.addEventListener('click', downloadSelectedImages);
     refs.filter.addEventListener('change', renderImageGrid);
     refs.toggleSelectBtn.addEventListener('click', toggleSelectMode);
 
-    refs.imageGrid.addEventListener('click', (event) => {
-      const btn = event.target.closest('button[data-download]');
-      if (!btn) return;
-      downloadSingleImage(Number(btn.dataset.download));
+    refs.imageGrid.addEventListener('click', async (event) => {
+      const downloadBtn = event.target.closest('button[data-download-url]');
+      if (downloadBtn) {
+        try {
+          await downloadSingleImageByUrl(downloadBtn.dataset.downloadUrl, 0);
+          setImageStatus('Image downloaded.');
+        } catch (error) {
+          setImageStatus(`Download failed: ${error.message}`);
+        }
+      }
+    });
+
+    refs.imageGrid.addEventListener('change', (event) => {
+      const checkbox = event.target.closest('input[data-select-url]');
+      if (!checkbox) return;
+
+      if (checkbox.checked) {
+        state.selectedUrls.add(checkbox.dataset.selectUrl);
+      } else {
+        state.selectedUrls.delete(checkbox.dataset.selectUrl);
+      }
+
+      updateBulkButtons();
     });
 
     refs.autoDownload.addEventListener('change', async () => {
@@ -242,11 +370,16 @@
     refs.highRes.addEventListener('change', async () => {
       state.settings.highRes = refs.highRes.checked;
       await saveSettings();
+      renderImageGrid();
     });
 
     chrome.runtime.onMessage.addListener((message) => {
       if (message.type === 'CAPTURE_PROGRESS') {
         setProgress(message.progress || 0);
+      }
+
+      if (message.type === 'TRIGGER_AUTO_SCAN') {
+        scheduleAutoScan('Screenshot completed. Auto scanning images...');
       }
     });
   }
@@ -254,5 +387,6 @@
   (async function init() {
     bindEvents();
     await loadSettings();
+    scheduleAutoScan('Popup opened. Auto scanning images...');
   })();
 })();

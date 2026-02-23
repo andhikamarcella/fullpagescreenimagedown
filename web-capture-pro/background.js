@@ -2,6 +2,11 @@
 importScripts('utils.js');
 
 const captureSessions = new Map();
+let captureInProgress = false;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 async function getActiveTab() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
@@ -12,12 +17,17 @@ function sendMessage(tabId, message) {
   return chrome.tabs.sendMessage(tabId, message);
 }
 
-async function wait(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
 async function captureVisible(windowId) {
   return chrome.tabs.captureVisibleTab(windowId, { format: 'png' });
+}
+
+async function captureVisibleWithRetry(windowId) {
+  try {
+    return await captureVisible(windowId);
+  } catch (error) {
+    await delay(500);
+    return captureVisible(windowId);
+  }
 }
 
 async function ensureContentScript(tabId) {
@@ -31,76 +41,117 @@ async function ensureContentScript(tabId) {
   }
 }
 
+function buildTimestamp() {
+  const now = new Date();
+  return [
+    now.getFullYear(),
+    String(now.getMonth() + 1).padStart(2, '0'),
+    String(now.getDate()).padStart(2, '0'),
+    String(now.getHours()).padStart(2, '0'),
+    String(now.getMinutes()).padStart(2, '0'),
+    String(now.getSeconds()).padStart(2, '0')
+  ].join('');
+}
+
+function getDomain(url) {
+  try {
+    return new URL(url).hostname;
+  } catch {
+    return 'site';
+  }
+}
+
 function makeImageFilename(url) {
-  const domain = (() => {
-    try {
-      return new URL(url).hostname;
-    } catch {
-      return 'site';
-    }
-  })();
+  const domain = getDomain(url);
   return WebCaptureUtils.domainTimestampFilename('png', 'fullpage', domain);
 }
 
+function makeDownloadImageFilename(url, pageUrl, index = 1) {
+  const domain = WebCaptureUtils.safeFilename(getDomain(pageUrl || url));
+  const ext = (() => {
+    const match = url.match(/\.(jpe?g|png|webp|gif|bmp)(?:\?|$)/i);
+    return match ? match[1].toLowerCase() : 'jpg';
+  })();
+
+  return `${domain}_${buildTimestamp()}_${String(index).padStart(3, '0')}.${ext}`;
+}
+
 async function startFullPageCapture() {
-  const tab = await getActiveTab();
-  if (!tab || !tab.id) throw new Error('No active tab found.');
-
-  await ensureContentScript(tab.id);
-
-  const dimRes = await sendMessage(tab.id, { type: 'GET_PAGE_DIMENSIONS' });
-  if (!dimRes?.ok) throw new Error(dimRes?.error || 'Unable to read page dimensions.');
-
-  const dimensions = dimRes.data;
-  const maxSegments = 120;
-  const step = Math.max(200, dimensions.viewportHeight - 120);
-
-  const ys = [];
-  for (let y = 0; y < dimensions.totalHeight; y += step) {
-    ys.push(y);
-    if (ys.length > maxSegments) break;
+  if (captureInProgress) {
+    throw new Error('A full page capture is already running.');
   }
 
-  const session = {
-    startedAt: Date.now(),
-    tabId: tab.id,
-    captures: []
-  };
-  captureSessions.set(tab.id, session);
+  captureInProgress = true;
 
-  for (let i = 0; i < ys.length; i += 1) {
-    const y = ys[i];
-    const scrolled = await sendMessage(tab.id, { type: 'SCROLL_TO', y });
-    if (!scrolled?.ok) throw new Error('Failed to scroll the page for capture.');
+  let tab;
+  try {
+    tab = await getActiveTab();
+    if (!tab || !tab.id) throw new Error('No active tab found.');
 
-    await wait(140);
-    const dataUrl = await captureVisible(tab.windowId);
-    session.captures.push({ y: scrolled.y, dataUrl });
+    await ensureContentScript(tab.id);
 
-    chrome.runtime.sendMessage({
-      type: 'CAPTURE_PROGRESS',
-      progress: Math.round(((i + 1) / ys.length) * 100)
-    }).catch(() => {});
-  }
+    const dimRes = await sendMessage(tab.id, { type: 'GET_PAGE_DIMENSIONS' });
+    if (!dimRes?.ok) throw new Error(dimRes?.error || 'Unable to read page dimensions.');
 
-  await sendMessage(tab.id, { type: 'RESTORE_SCROLL', y: dimensions.initialScrollY });
+    const dimensions = dimRes.data;
+    const maxSegments = 120;
+    const step = Math.max(200, dimensions.viewportHeight - 120);
 
-  const stitched = await sendMessage(tab.id, {
-    type: 'STITCH_SCREENSHOT',
-    payload: {
-      captures: session.captures,
-      dimensions
+    const ys = [];
+    for (let y = 0; y < dimensions.totalHeight; y += step) {
+      ys.push(y);
+      if (ys.length >= maxSegments) break;
     }
-  });
 
-  captureSessions.delete(tab.id);
+    const session = {
+      startedAt: Date.now(),
+      tabId: tab.id,
+      captures: []
+    };
+    captureSessions.set(tab.id, session);
 
-  if (!stitched?.ok) throw new Error(stitched?.error || 'Failed to stitch screenshot.');
+    for (let i = 0; i < ys.length; i += 1) {
+      const y = ys[i];
+      const scrolled = await sendMessage(tab.id, { type: 'SCROLL_TO', y });
+      if (!scrolled?.ok) throw new Error('Failed to scroll the page for capture.');
 
-  return {
-    dataUrl: stitched.dataUrl,
-    filename: makeImageFilename(tab.url || 'site')
-  };
+      await delay(200);
+      const dataUrl = await captureVisibleWithRetry(tab.windowId);
+      session.captures.push({ y: scrolled.y, dataUrl });
+      await delay(300);
+
+      chrome.runtime.sendMessage({
+        type: 'CAPTURE_PROGRESS',
+        progress: Math.round(((i + 1) / ys.length) * 100)
+      }).catch(() => {});
+    }
+
+    await sendMessage(tab.id, { type: 'RESTORE_SCROLL', y: dimensions.initialScrollY });
+
+    const stitched = await sendMessage(tab.id, {
+      type: 'STITCH_SCREENSHOT',
+      payload: {
+        captures: session.captures,
+        dimensions
+      }
+    });
+
+    captureSessions.delete(tab.id);
+
+    if (!stitched?.ok) throw new Error(stitched?.error || 'Failed to stitch screenshot.');
+
+    chrome.runtime.sendMessage({ type: 'TRIGGER_AUTO_SCAN' }).catch(() => {});
+
+    return {
+      dataUrl: stitched.dataUrl,
+      filename: makeImageFilename(tab.url || 'site')
+    };
+  } finally {
+    if (tab?.id) {
+      captureSessions.delete(tab.id);
+    }
+    captureInProgress = false;
+  }
 }
 
 async function downloadUrl(url, filename) {
@@ -121,6 +172,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch (error) {
         sendResponse({ ok: false, error: error.message });
       }
+      return;
     }
 
     if (message.type === 'DOWNLOAD_DATA_URL') {
@@ -130,30 +182,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       } catch (error) {
         sendResponse({ ok: false, error: error.message });
       }
+      return;
     }
 
     if (message.type === 'DOWNLOAD_IMAGE_URL') {
       try {
         const url = WebCaptureUtils.guessFullSizeUrl(message.url);
-        const domain = sender?.tab?.url ? new URL(sender.tab.url).hostname : 'site';
-        const ext = (() => {
-          const m = url.match(/\.(jpe?g|png|webp|gif|bmp)(?:\?|$)/i);
-          return m ? m[1].toLowerCase() : 'jpg';
-        })();
-        const index = String(message.index || 1).padStart(2, '0');
-        const filename = `${WebCaptureUtils.safeFilename(domain)}_image_${index}.${ext}`;
+        const filename = makeDownloadImageFilename(url, sender?.tab?.url, message.index || 1);
         await downloadUrl(url, filename);
         sendResponse({ ok: true });
       } catch (error) {
         sendResponse({ ok: false, error: error.message });
       }
+      return;
     }
 
     if (message.type === 'DOWNLOAD_IMAGE_FROM_CLICK') {
       try {
         const url = WebCaptureUtils.guessFullSizeUrl(message.imageUrl);
-        const domain = message.referer ? new URL(message.referer).hostname : 'site';
-        await downloadUrl(url, `${WebCaptureUtils.safeFilename(domain)}_clicked_image.jpg`);
+        const filename = makeDownloadImageFilename(url, message.referer, 1);
+        await downloadUrl(url, filename);
         sendResponse({ ok: true });
       } catch (error) {
         sendResponse({ ok: false, error: error.message });
